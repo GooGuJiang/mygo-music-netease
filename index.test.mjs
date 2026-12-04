@@ -916,3 +916,219 @@ test("eapi requests pair the desktop User-Agent with the PC payload and host", a
   assert.ok(seenHeaders["User-Agent"].includes(`NeteaseMusicDesktop/${seenPayload.data.header.appver}`));
   assert.ok(!seenHeaders["User-Agent"].includes("iPhone"));
 });
+
+test("togetherJoin resolves 163cn.tv share text, accepts invitation and syncs tracks and command", async () => {
+  const seen = [];
+  const saved = { cookies: { MUSIC_U: "synthetic" }, profile: { id: "1001", name: "Alice", imageUrl: "" } };
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 1001, nickname: "Alice", avatarUrl: "" } });
+    }
+    if (url === "https://163cn.tv/bmvfp4g5") {
+      seen.push({ url, method: init.method, redirect: init.redirect });
+      return {
+        ok: false,
+        status: 302,
+        headers: { get: (k) => k.toLowerCase() === "location" ? "https://st.music.163.com/listen-together/share/?songId=366577&roomId=room_abc_123&inviterId=5046134704" : null },
+      };
+    }
+    const req = decode(init.body);
+    seen.push(req);
+    switch (req.path) {
+      case "/api/v3/song/detail":
+        return response({ code: 200, songs: [song(366577), song(888)], privileges: [] });
+      case "/api/listen/together/room/check":
+        assert.equal(req.data.roomId, "room_abc_123");
+        return response({ code: 200, data: { joinable: true } });
+      case "/api/listen/together/play/invitation/accept":
+        assert.equal(req.data.roomId, "room_abc_123");
+        assert.equal(req.data.inviterId, "5046134704");
+        return response({ code: 200, data: { roomInfo: { roomId: "room_abc_123", creatorId: 5046134704 } } });
+      case "/api/listen/together/sync/notice":
+        return response({ code: 200, data: { result: true } });
+      case "/api/listen/together/status/get":
+        return response({
+          code: 200,
+          data: {
+            inRoom: true,
+            roomInfo: {
+              roomId: "room_abc_123",
+              creatorId: 5046134704,
+              roomUsers: [
+                { userId: 5046134704, nickname: "Bob", avatarUrl: "http://p1.music.126.net/bob.jpg" },
+                { userId: 1001, nickname: "Alice", avatarUrl: "http://p1.music.126.net/alice.jpg" },
+              ],
+            },
+          },
+        });
+      case "/api/listen/together/sync/playlist/get":
+        return response({
+          code: 200,
+          data: {
+            playlist: {
+              version: [{ userId: 5046134704, version: 3 }],
+              playMode: "ORDER_LOOP",
+              displayList: { result: ["366577", "888"], changed: true },
+            },
+            playCommand: {
+              commandType: "PLAY",
+              playStatus: "PLAY",
+              progress: 42000,
+              formerSongId: "366577",
+              targetSongId: "366577",
+              serverSeq: 9,
+              userId: 5046134704,
+            },
+          },
+        });
+      default:
+        throw new Error(`unexpected path: ${req.path}`);
+    }
+  }, saved);
+
+  const room = await plugin.togetherJoin({
+    invite: "我的耳机分你一半，和我一起听歌吧～快点开看看 https://163cn.tv/bmvfp4g5 (@网易云音乐 )",
+  });
+  assert.equal(room.roomId, "room_abc_123");
+  assert.equal(room.creatorId, "5046134704");
+  assert.equal(room.status, "together");
+  assert.equal(room.members.length, 2);
+  assert.deepEqual(room.trackIds, ["366577", "888"]);
+  assert.deepEqual(room.tracks.map((t) => t.id), ["366577", "888"]);
+  assert.equal(room.command.targetSongId, "366577");
+  assert.equal(room.command.progress, 42000);
+  assert.equal(room.command.playStatus, "PLAY");
+  assert.equal(seen[0].redirect, "manual");
+});
+
+test("togetherCreate creates room, builds short share link, reports list/command and leaves", async () => {
+  const reports = [];
+  const saved = { cookies: { MUSIC_U: "synthetic" }, profile: { id: "1001", name: "Alice", imageUrl: "" } };
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 1001, nickname: "Alice", avatarUrl: "" } });
+    }
+    const req = decode(init.body);
+    reports.push(req);
+    switch (req.path) {
+      case "/api/listen/together/room/create":
+        return response({
+          code: 200,
+          data: {
+            type: "NEW_ROOM",
+            roomInfo: {
+              roomId: "room_new_1",
+              creatorId: 1001,
+              roomUsers: [{ userId: 1001, nickname: "Alice", avatarUrl: "" }],
+            },
+          },
+        });
+      case "/api/middle/shorturl/generate":
+        assert.match(req.data.url, /st\.music\.163\.com\/listen-together\/share\/\?songId=366577&roomId=room_new_1&inviterId=1001/);
+        return response({ code: 200, data: { shortUrl: "https://163cn.tv/newroom1" } });
+      case "/api/listen/together/sync/list/command/report":
+      case "/api/listen/together/play/command/report":
+      case "/api/listen/together/heartbeat":
+        return response({ code: 200, data: { result: true } });
+      case "/api/listen/together/end/v2":
+        return response({ code: 200, data: { success: true } });
+      default:
+        throw new Error(`unexpected path: ${req.path}`);
+    }
+  }, saved);
+
+  const created = await plugin.togetherCreate({ songId: "366577" });
+  assert.equal(created.roomId, "room_new_1");
+  assert.equal(created.status, "waiting");
+  assert.equal(created.shareUrl, "https://163cn.tv/newroom1");
+  assert.ok(created.shareText.includes("https://163cn.tv/newroom1"));
+
+  await plugin.togetherReportList({ roomId: "room_new_1", type: "REPLACE", playMode: "RANDOM", trackIds: ["366577", "999"] });
+  const listReq = reports.find((r) => r.path === "/api/listen/together/sync/list/command/report");
+  const listParam = JSON.parse(listReq.data.playlistParam);
+  assert.equal(listParam.commandType, "REPLACE");
+  assert.equal(listParam.playMode, "RANDOM");
+  assert.deepEqual(listParam.displayList, ["366577", "999"]);
+  assert.equal(listParam.version[0].version, 1);
+
+  await plugin.togetherReportCommand({
+    roomId: "room_new_1", type: "PLAY", playStatus: "PLAY",
+    progress: 12000, formerSongId: "366577", targetSongId: "366577", clientSeq: 2,
+  });
+  const cmdReq = reports.find((r) => r.path === "/api/listen/together/play/command/report");
+  const cmdInfo = JSON.parse(cmdReq.data.commandInfo);
+  assert.equal(cmdInfo.commandType, "PLAY");
+  assert.equal(cmdInfo.progress, 12000);
+
+  await plugin.togetherHeartbeat({ roomId: "room_new_1", songId: "366577", playStatus: "PLAY", progress: 15000 });
+  await plugin.togetherLeave({ roomId: "room_new_1" });
+  const leaveReq = reports.find((r) => r.path === "/api/listen/together/end/v2");
+  assert.equal(leaveReq.data.roomId, "room_new_1");
+});
+
+test("togetherSync skips track detail requests when trackIds are unchanged, supports notice, and reports alone on 488", async () => {
+  let detailCalls = 0;
+  let noticeCalls = 0;
+  let ended = false;
+  const saved = { cookies: { MUSIC_U: "synthetic" }, profile: { id: "1001", name: "Alice", imageUrl: "" } };
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 1001, nickname: "Alice", avatarUrl: "" } });
+    }
+    const req = decode(init.body);
+    if (req.path === "/api/v3/song/detail") {
+      detailCalls++;
+      return response({ code: 200, songs: [song(10), song(20)], privileges: [] });
+    }
+    if (req.path === "/api/listen/together/sync/notice") {
+      noticeCalls++;
+      return response({ code: 200, data: { result: true } });
+    }
+    if (ended) return response({ code: 488, message: "房间已结束" });
+    if (req.path === "/api/listen/together/status/get") {
+      return response({ code: 200, data: { inRoom: true, roomInfo: { roomId: "r1", creatorId: 1001, roomUsers: [{ userId: 1001, nickname: "Alice" }] } } });
+    }
+    if (req.path === "/api/listen/together/sync/playlist/get") {
+      return response({
+        code: 200,
+        data: {
+          playlist: { version: [{ userId: 1001, version: 1 }], playMode: "ORDER_LOOP", displayList: { result: ["10", "20"] } },
+          playCommand: { commandType: "PLAY", playStatus: "PLAY", progress: 5000, targetSongId: "10", serverSeq: 1 },
+        },
+      });
+    }
+    if (req.path === "/api/middle/shorturl/generate") {
+      return response({ code: 200, data: { shortUrl: "https://163cn.tv/r1" } });
+    }
+    throw new Error(`unexpected path: ${req.path}`);
+  }, saved);
+
+  const first = await plugin.togetherSync({ roomId: "r1", knownTrackIds: [] });
+  assert.equal(detailCalls, 1);
+  assert.equal(noticeCalls, 0);
+  assert.equal(first.tracks.length, 2);
+
+  const second = await plugin.togetherSync({ roomId: "r1", knownTrackIds: ["10", "20"], notice: true });
+  assert.equal(detailCalls, 1);
+  assert.equal(noticeCalls, 1);
+  assert.equal(second.tracks.length, 0);
+  assert.deepEqual(second.trackIds, ["10", "20"]);
+
+  ended = true;
+  const third = await plugin.togetherSync({ roomId: "r1", knownTrackIds: ["10", "20"] });
+  assert.equal(third.status, "alone");
+});
+
+test("togetherJoin rejects non-NetEase links and requires login when signed out", async () => {
+  const { plugin: guest } = await setup(async () => { throw new Error("unexpected network"); });
+  await assert.rejects(guest.togetherJoin({ invite: "https://163cn.tv/abc" }), (e) => e.code === "signIn");
+
+  const saved = { cookies: { MUSIC_U: "synthetic" }, profile: { id: "1001", name: "Alice", imageUrl: "" } };
+  const { plugin } = await setup(async (url) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 1001, nickname: "Alice", avatarUrl: "" } });
+    }
+    throw new Error("unexpected network");
+  }, saved);
+  await assert.rejects(plugin.togetherJoin({ invite: "https://example.com/listen?roomId=1&inviterId=2" }), /仅支持网易云/);
+});
